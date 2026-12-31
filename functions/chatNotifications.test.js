@@ -2,7 +2,7 @@ import { describe, it, expect, vi } from 'vitest'
 
 vi.mock('firebase-functions/v2/firestore', () => ({ onDocumentCreated: vi.fn((_path, handler) => handler) }))
 vi.mock('firebase-admin/app', () => ({ getApps: () => [], initializeApp: vi.fn() }))
-vi.mock('firebase-admin/firestore', () => ({ getFirestore: vi.fn() }))
+vi.mock('firebase-admin/firestore', () => ({ getFirestore: vi.fn(), GrpcStatus: { ALREADY_EXISTS: 6 } }))
 vi.mock('firebase-admin/messaging', () => ({ getMessaging: vi.fn() }))
 
 import {
@@ -29,7 +29,7 @@ describe('Cloud Function Chat Notifications', () => {
 
   describe('handleResolutionChatMessage', () => {
     it('dispatches notification without leaking private phone numbers or emails', async () => {
-      const mockNotificationsAdd = vi.fn().mockResolvedValue({ id: 'notif-1' })
+      const mockCreate = vi.fn().mockResolvedValue({ id: 'notif-1' })
       const mockIssueGet = vi.fn().mockResolvedValue({
         exists: true,
         data: () => ({
@@ -46,7 +46,7 @@ describe('Cloud Function Chat Notifications', () => {
             return { doc: () => ({ get: mockIssueGet }) }
           }
           if (name === 'notifications') {
-            return { add: mockNotificationsAdd }
+            return { doc: () => ({ create: mockCreate }) }
           }
           return {}
         },
@@ -82,8 +82,8 @@ describe('Cloud Function Chat Notifications', () => {
       expect(res.pushDispatched).toBe(true)
 
       // Verify in-app notification doc was saved
-      expect(mockNotificationsAdd).toHaveBeenCalledTimes(1)
-      const notifData = mockNotificationsAdd.mock.calls[0][0]
+      expect(mockCreate).toHaveBeenCalledTimes(1)
+      const notifData = mockCreate.mock.calls[0][0]
       expect(notifData.recipientUid).toBe('citizen-uid-456')
       expect(notifData.type).toBe('resolution_chat')
       expect(notifData.issueId).toBe('CMP-2026-8888')
@@ -128,38 +128,111 @@ describe('Cloud Function Chat Notifications', () => {
       expect(res).toMatchObject({ dispatched: false, reason: 'self_notification' })
     })
 
-    it('deduplicates replayed message triggers and respects push=false opt-out (#705)', async () => {
-      const notifs = new Map()
-      const mockMessaging = { send: vi.fn().mockResolvedValue('ok') }
+    function chatDelivery({ push = true, writeError } = {}) {
+      const notifications = new Map()
+      const write = vi.fn((id, data) => notifications.set(id, data))
+      const messaging = { send: vi.fn().mockResolvedValue('ok') }
       const firestore = {
-        collection: (name) => {
+        collection(name) {
           if (name === 'issues') {
             return { doc: () => ({ get: async () => ({ exists: true, data: () => ({ reportedBy: 'cit-1' }) }) }) }
           }
           if (name === 'users') {
-            return { doc: () => ({ get: async () => ({ exists: true, data: () => ({ notificationPreferences: { push: false } }) }) }) }
+            return { doc: () => ({ get: async () => ({ exists: true, data: () => ({ notificationPreferences: { push } }) }) }) }
           }
           if (name === 'notifications') {
             return {
               doc: (id) => ({
-                get: async () => ({ exists: notifs.has(id), data: () => notifs.get(id) }),
-                set: async (data) => notifs.set(id, data),
+                create: async (data) => {
+                  if (writeError) throw writeError
+                  if (notifications.has(id)) {
+                    throw Object.assign(new Error('Already exists'), { code: 6 })
+                  }
+                  write(id, data)
+                },
               }),
             }
           }
-          return {}
         },
       }
       const snapshot = { data: () => ({ senderId: 'off-1', senderRole: 'officer' }) }
-      const context = { params: { issueId: 'CMP-77', messageId: 'msg-1' } }
+      const deliver = (messageId) => handleResolutionChatMessage(
+        snapshot, { params: { issueId: 'CMP-77', messageId } }, { firestore, messaging }
+      )
+      return { deliver, write, send: messaging.send }
+    }
 
-      const first = await handleResolutionChatMessage(snapshot, context, { firestore, messaging: mockMessaging })
-      expect(first.dispatched).toBe(true)
-      expect(first.pushDispatched).toBe(false)
-      expect(mockMessaging.send).not.toHaveBeenCalled()
+    it('deduplicates replayed message triggers and respects push=false opt-out (#705)', async () => {
+      const { deliver, write, send } = chatDelivery({ push: false })
+      expect(await deliver('msg-1')).toMatchObject({ dispatched: true, pushDispatched: false })
+      expect(await deliver('msg-1')).toMatchObject({
+        dispatched: false, skipped: true, reason: 'duplicate_message',
+      })
+      expect(write).toHaveBeenCalledTimes(1)
+      expect(send).not.toHaveBeenCalled()
+    })
 
-      const second = await handleResolutionChatMessage(snapshot, context, { firestore, messaging: mockMessaging })
-      expect(second).toMatchObject({ dispatched: false, skipped: true, reason: 'duplicate_message' })
+    it('writes and pushes only once for concurrent deliveries of the same message (#919)', async () => {
+      const { deliver, write, send } = chatDelivery()
+      const results = await Promise.all([deliver('msg-1'), deliver('msg-1')])
+
+      expect(write).toHaveBeenCalledTimes(1)
+      expect(send).toHaveBeenCalledTimes(1)
+      expect(results).toEqual(expect.arrayContaining([
+        expect.objectContaining({ dispatched: true, pushDispatched: true }),
+        {
+          dispatched: false,
+          skipped: true,
+          reason: 'duplicate_message',
+          notificationId: 'chat_CMP-77_msg-1',
+          recipientUid: 'cit-1',
+          pushDispatched: false,
+        },
+      ]))
+    })
+
+    it('dispatches distinct messages on the same issue independently', async () => {
+      const { deliver, write, send } = chatDelivery()
+      const results = await Promise.all([deliver('msg-1'), deliver('msg-2')])
+      expect(results.map(result => result.notificationId)).toEqual(['chat_CMP-77_msg-1', 'chat_CMP-77_msg-2'])
+      expect(write).toHaveBeenCalledTimes(2)
+      expect(send).toHaveBeenCalledTimes(2)
+    })
+
+    it('recognizes an already-exists code without sending a push', async () => {
+      const writeError = Object.assign(new Error('Duplicate'), { code: 'already-exists' })
+      const { deliver, send } = chatDelivery({ writeError })
+      expect(await deliver('msg-1')).toMatchObject({ reason: 'duplicate_message', skipped: true })
+      expect(send).not.toHaveBeenCalled()
+    })
+
+    it('keeps the add fallback for messages without an ID', async () => {
+      const add = vi.fn().mockResolvedValue({ id: 'generated' })
+      const firestore = {
+        collection: (name) => name === 'notifications'
+          ? { add }
+          : { doc: () => ({ get: async () => ({ exists: false }) }) },
+      }
+      const result = await handleResolutionChatMessage(
+        { data: () => ({ senderId: 'off-1', recipientUid: 'cit-1' }) },
+        { params: { issueId: 'CMP-77' } },
+        { firestore }
+      )
+      expect(result).toMatchObject({ dispatched: true, notificationId: null })
+      expect(add).toHaveBeenCalledTimes(1)
+    })
+
+    it('reports other write failures without sending a push', async () => {
+      const writeError = Object.assign(new Error('Unavailable'), { code: 14 })
+      const { deliver, write, send } = chatDelivery({ writeError })
+      const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+      try {
+        expect(await deliver('msg-1')).toEqual({ dispatched: false, error: 'Unavailable' })
+        expect(write).not.toHaveBeenCalled()
+        expect(send).not.toHaveBeenCalled()
+      } finally {
+        log.mockRestore()
+      }
     })
 
     it('masks national IDs and handles long strings without @ safely (#705)', () => {

@@ -5,7 +5,7 @@
 
 import { onDocumentCreated } from 'firebase-functions/v2/firestore'
 import { getApps, initializeApp } from 'firebase-admin/app'
-import { getFirestore } from 'firebase-admin/firestore'
+import { getFirestore, GrpcStatus } from 'firebase-admin/firestore'
 import { getMessaging } from 'firebase-admin/messaging'
 
 const EMAIL_REGEX = /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/gi
@@ -113,28 +113,24 @@ export async function handleResolutionChatMessage(snapshot, context = {}, option
       createdAt: new Date(),
     }
 
-    // Save in-app notification idempotently when doc() is supported
-    if (firestore) {
-      const notifCol = firestore.collection('notifications')
-      if (deterministicNotifId && typeof notifCol?.doc === 'function') {
-        const notifRef = notifCol.doc(deterministicNotifId)
-        const existing = typeof notifRef.get === 'function' ? await notifRef.get() : null
-        if (existing?.exists) {
-          return {
-            dispatched: false,
-            skipped: true,
-            reason: 'duplicate_message',
-            notificationId: deterministicNotifId,
-            recipientUid,
-            pushDispatched: false,
-          }
+    const notifications = firestore.collection('notifications')
+    if (deterministicNotifId) {
+      // Only the invocation that creates the notification may send the push.
+      try {
+        await notifications.doc(deterministicNotifId).create(notificationPayload)
+      } catch (err) {
+        if (err.code !== GrpcStatus.ALREADY_EXISTS && err.code !== 'already-exists') throw err
+        return {
+          dispatched: false,
+          skipped: true,
+          reason: 'duplicate_message',
+          notificationId: deterministicNotifId,
+          recipientUid,
+          pushDispatched: false,
         }
-        if (typeof notifRef.set === 'function') {
-          await notifRef.set(notificationPayload)
-        }
-      } else if (typeof notifCol?.add === 'function') {
-        await notifCol.add(notificationPayload)
       }
+    } else {
+      await notifications.add(notificationPayload)
     }
 
     // Dispatch Web Push notification via FCM if allowed and messaging instance is provided
