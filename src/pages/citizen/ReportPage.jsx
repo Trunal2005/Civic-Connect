@@ -1,4 +1,4 @@
-﻿import { enqueueOfflineSubmission } from '@/utils/offlineSyncQueue'
+import { enqueueOfflineSubmission } from '@/utils/offlineSyncQueue'
 import { prepareComplaint, submitOnlineComplaint } from '@/firebase/complaintSubmission'
 import { saveComplaintDraft, getSavedComplaintDrafts, removeOfflineDraftWithIdb } from '@/utils/idbOfflineDrafts'
 import { useState, useEffect, useCallback, useRef } from 'react'

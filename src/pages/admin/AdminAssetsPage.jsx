@@ -2,6 +2,7 @@ import { useState, useEffect, useMemo } from 'react'
 import { Building2, GitBranch, ArrowLeftRight, CalendarClock, Plus, Archive, Search, Trash2, Check, X } from 'lucide-react'
 import toast from 'react-hot-toast'
 import { PageHeader } from '@/components/common/PageHeader'
+import { AssetQrGeneratorCard } from '@/components/admin/AssetQrGeneratorCard'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -236,6 +237,8 @@ export function AdminAssetsPage() {
       </div>
 
       {activeTab === 'assets' && (
+        <>
+          <AssetQrGeneratorCard />
         <div className="space-y-6">
           <Card>
             <CardHeader>
@@ -360,6 +363,7 @@ export function AdminAssetsPage() {
             )}
           </div>
         </div>
+        </>
       )}
 
       {activeTab === 'dependencies' && (
