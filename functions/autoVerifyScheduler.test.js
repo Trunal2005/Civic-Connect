@@ -8,6 +8,14 @@ vi.mock('firebase-admin/firestore', () => ({
   FieldValue: { serverTimestamp: () => 'SERVER_TS' },
 }))
 
+vi.mock('../src/firebase/services', () => ({ db: {} }))
+vi.mock('firebase/firestore', () => ({ serverTimestamp: () => 'SERVER_TS' }))
+
+import {
+  GENESIS_AUDIT_HASH,
+  buildChainedComplaintEvent,
+  verifyAuditChain,
+} from '../src/firebase/complaintEvents.js'
 import { processExpiredPendingVerifications } from './autoVerifyScheduler.js'
 
 describe('processExpiredPendingVerifications', () => {
@@ -41,6 +49,7 @@ describe('processExpiredPendingVerifications', () => {
     runTransaction: vi.fn(async (callback) => {
       const mockTransaction = {
         get: vi.fn(async (docRef) => {
+          if (docRef.sequenceQuery) return { empty: !docRef.hasSequence }
           const doc = mockDocs.find((d) => d.id === docRef.id)
           return {
             exists: !!doc,
@@ -50,6 +59,9 @@ describe('processExpiredPendingVerifications', () => {
         }),
         update: vi.fn((docRef, data) => {
           transactionUpdates.push({ docRef, data })
+        }),
+        create: vi.fn((docRef, data) => {
+          transactionSets.push({ docRef, data })
         }),
         set: vi.fn((docRef, data) => {
           transactionSets.push({ docRef, data })
@@ -81,10 +93,13 @@ describe('processExpiredPendingVerifications', () => {
         id: 'issue-1',
         collection: vi.fn(() => ({
           doc: vi.fn(() => ({ id: 'event-1' })),
+          orderBy: () => ({ limit: () => ({ sequenceQuery: true }) }),
         })),
       },
       data: {
         complaintId: 'CMP-101',
+        auditEventCount: 0,
+        auditChainHeadHash: GENESIS_AUDIT_HASH,
         status: 'Pending Verification',
         verificationDeadline: { toMillis: () => pastDate.getTime() },
         reportedBy: 'citizen-123',
@@ -171,44 +186,102 @@ describe('processExpiredPendingVerifications', () => {
     expect(transactionUpdates).toHaveLength(0)
   })
 
-  it('preserves cryptographic audit hash-chain continuity on auto-verification (#640)', async () => {
-    const pastDate = new Date(Date.now() - 6 * 24 * 60 * 60 * 1000)
-    mockDocs = [
-      {
-        id: 'issue-chain',
-        ref: {
-          id: 'issue-chain',
-          collection: vi.fn(() => ({ doc: vi.fn(() => ({ id: 'event-chain' })) })),
-        },
-        data: {
-          complaintId: 'CMP-CHAIN',
-          status: 'Pending Verification',
-          verificationDeadline: { toMillis: () => pastDate.getTime() },
-          lastEventHash: 'abc123prevhash',
-          auditSequence: 3,
-        },
+  function expiredIssue(metadata, hasSequence = false) {
+    const events = {
+      doc: (id) => ({ id, path: `issues/issue-chain/events/${id}` }),
+      orderBy: (field) => ({
+        limit: (count) => ({ sequenceQuery: field === 'sequence' && count === 1, hasSequence }),
+      }),
+    }
+    return {
+      id: 'issue-chain',
+      ref: { id: 'issue-chain', collection: () => events },
+      data: {
+        status: 'Pending Verification',
+        verificationDeadline: { toMillis: () => 1 },
+        reportedBy: 'citizen-123',
+        ...metadata,
       },
-    ]
+    }
+  }
 
+  it.each([{}, { auditSequence: 3, lastEventHash: 'a'.repeat(64) }])(
+    'extends a verified history exactly once with legacy fields %j (#640, #920)',
+    async (legacy) => {
+      const first = await buildChainedComplaintEvent({
+        sequence: 1,
+        action: 'Submitted resolution',
+        previousStatus: 'In Progress',
+        newStatus: 'Pending Verification',
+      })
+      const issue = expiredIssue({
+        auditEventCount: 1,
+        auditChainHeadHash: first.eventHash,
+        // Stale scheduler fields must never override the lifecycle metadata.
+        ...legacy,
+      }, true)
+      mockDocs = [issue]
+      expect((await verifyAuditChain([first], issue.data)).status).toBe('verified')
+
+      const result = await processExpiredPendingVerifications(new Date(), mockDb)
+      expect(result.autoVerifiedCount).toBe(1)
+      const { data: event, docRef } = transactionSets.find(s => s.data.action)
+      const updated = { ...issue.data, ...transactionUpdates[0].data }
+      expect([first.sequence, event.sequence]).toEqual([1, 2])
+      expect(event.prevHash).toBe(first.eventHash)
+      expect(docRef.id).toBe(event.eventHash)
+      expect(updated).toMatchObject({
+        status: 'Resolved',
+        auditEventCount: 2,
+        auditChainHeadHash: event.eventHash,
+      })
+      expect(await verifyAuditChain([first, event], updated)).toMatchObject({
+        status: 'verified', verifiedCount: 2, errors: [],
+      })
+
+      issue.data = updated
+      const retry = await processExpiredPendingVerifications(new Date(), mockDb)
+      expect(retry.skippedCount).toBe(1)
+      expect(transactionUpdates).toHaveLength(1)
+      expect(transactionSets).toHaveLength(2)
+      expect(transactionSets.filter(s => s.data.recipientUid)).toHaveLength(1)
+    }
+  )
+
+  it('starts at genesis for an unchained legacy history', async () => {
+    mockDocs = [expiredIssue({})]
+    await processExpiredPendingVerifications(new Date(), mockDb)
+    const event = transactionSets[0].data
+    expect(event).toMatchObject({ sequence: 1, prevHash: GENESIS_AUDIT_HASH })
+    const history = [{ action: 'Legacy update' }, event]
+    expect(await verifyAuditChain(history, transactionUpdates[0].data)).toMatchObject({
+      status: 'verified', legacyCount: 1, verifiedCount: 1,
+    })
+  })
+
+  it.each([
+    [{}, true],
+    [{ auditSequence: 3, lastEventHash: 'abc123prevhash' }, true],
+    [{ auditEventCount: 1 }, false],
+    [{ auditChainHeadHash: 'a'.repeat(64) }, false],
+    [{ auditEventCount: 1, auditChainHeadHash: GENESIS_AUDIT_HASH }, false],
+    [{ auditEventCount: 1, auditChainHeadHash: 'invalid' }, false],
+    [{ auditEventCount: -1, auditChainHeadHash: 'a'.repeat(64) }, false],
+  ])('does not reset an ambiguous chain with metadata %j', async (metadata, hasSequence) => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    mockDocs = [expiredIssue(metadata, hasSequence)]
     const result = await processExpiredPendingVerifications(new Date(), mockDb)
-    expect(result.autoVerifiedCount).toBe(1)
-    expect(transactionUpdates[0].data.auditSequence).toBe(4)
-    expect(transactionUpdates[0].data.lastEventHash).toMatch(/^[a-f0-9]{64}$/)
-    expect(transactionSets[0].data.previousHash).toBe('abc123prevhash')
-    expect(transactionSets[0].data.eventHash).toBe(transactionUpdates[0].data.lastEventHash)
-    expect(transactionSets[0].data.sequence).toBe(4)
+    expect(result.skippedCount).toBe(1)
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('needs reconciliation'))
+    expect(transactionUpdates).toHaveLength(0)
+    expect(transactionSets).toHaveLength(0)
   })
 
   it('drains multiple pages via startAfter cursor pagination (#640)', async () => {
-    const pastDate = new Date(Date.now() - 6 * 24 * 60 * 60 * 1000)
-    const makeDoc = (id) => ({
-      id,
-      ref: { id, collection: vi.fn(() => ({ doc: vi.fn(() => ({ id: `ev-${id}` })) })) },
-      data: {
-        status: 'Pending Verification',
-        verificationDeadline: { toMillis: () => pastDate.getTime() },
-      },
-    })
+    const makeDoc = (id) => {
+      const issue = expiredIssue({ reportedBy: null })
+      return { ...issue, id, ref: { ...issue.ref, id } }
+    }
     const allDocs = [makeDoc('i1'), makeDoc('i2'), makeDoc('i3')]
     mockDocs = allDocs
 

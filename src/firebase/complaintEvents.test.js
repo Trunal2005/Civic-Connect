@@ -1,5 +1,7 @@
 import { beforeEach, expect, it, vi } from 'vitest'
 import {
+  GENESIS_AUDIT_HASH,
+  verifyAuditChain,
   buildComplaintEvent,
   logComplaintEvent,
   addComplaintEventToBatch,

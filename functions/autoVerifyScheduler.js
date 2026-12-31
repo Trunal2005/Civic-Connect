@@ -10,17 +10,40 @@ import { getFirestore, Timestamp, FieldValue } from 'firebase-admin/firestore'
 
 export const DEFAULT_MAX_PAGES = 10
 
-function computeAutoVerifyEventHash({ previousHash, issueId, action, newStatus, nowIso }) {
-  const payload = JSON.stringify({
-    previousHash: previousHash || 'GENESIS',
-    issueId,
-    action,
+const GENESIS_AUDIT_HASH = '0'.repeat(64)
+
+async function buildAutoVerifyEvent(transaction, events, data) {
+  const count = data.auditEventCount ?? 0
+  const prevHash = data.auditChainHeadHash ?? GENESIS_AUDIT_HASH
+
+  // Never guess the next link from the old scheduler's incompatible fields.
+  if (!Number.isSafeInteger(count) || count < 0 || count >= Number.MAX_SAFE_INTEGER) return null
+  if (typeof prevHash !== 'string' || !/^[0-9a-f]{64}$/.test(prevHash)) return null
+  if ((count === 0) !== (prevHash === GENESIS_AUDIT_HASH)) return null
+
+  if (count === 0) {
+    // Firestore orderBy excludes unsequenced legacy events. A sequenced event
+    // without a usable parent head needs reconciliation, not another genesis.
+    const existing = await transaction.get(events.orderBy('sequence').limit(1))
+    if (!existing.empty) return null
+  }
+
+  // Match canonicalAuditPayload in src/firebase/complaintEvents.js exactly.
+  // Only functions/ is deployed, so keep the client SDK out of this runtime.
+  const payload = {
+    sequence: count + 1,
+    prevHash,
     actorUid: 'system:auto-verifier',
+    action: 'Resolution auto-verified',
     previousStatus: 'Pending Verification',
-    newStatus,
-    timestamp: nowIso,
-  })
-  return crypto.createHash('sha256').update(payload).digest('hex')
+    newStatus: 'Resolved',
+    remarks: 'Automatically resolved after 5-day citizen review window elapsed without dispute',
+  }
+  return {
+    ...payload,
+    eventHash: crypto.createHash('sha256').update(JSON.stringify(payload)).digest('hex'),
+    timestamp: FieldValue.serverTimestamp(),
+  }
 }
 
 export function getAdminDb() {
@@ -48,7 +71,6 @@ export async function processExpiredPendingVerifications(
 ) {
   const nowTimestamp = Timestamp.fromDate(nowDate)
   const safeMaxPages = Math.max(1, Number(maxPages) || DEFAULT_MAX_PAGES)
-  const nowIso = nowDate.toISOString()
 
   let processedCount = 0
   let autoVerifiedCount = 0
@@ -103,15 +125,11 @@ export async function processExpiredPendingVerifications(
             return { skipped: true, reason: 'Deadline not expired in fresh snapshot' }
           }
 
-          const previousHash = data.lastEventHash || data.auditChainHead || 'GENESIS'
-          const nextSequence = Number(data.auditSequence || 0) + 1
-          const eventHash = computeAutoVerifyEventHash({
-            previousHash,
-            issueId,
-            action: 'Resolution auto-verified',
-            newStatus: 'Resolved',
-            nowIso,
-          })
+          const events = issueRef.collection('events')
+          const event = await buildAutoVerifyEvent(transaction, events, data)
+          if (!event) {
+            return { skipped: true, needsReconciliation: true }
+          }
 
           // Apply atomic resolution with audit hash-chain head update
           transaction.update(issueRef, {
@@ -120,25 +138,13 @@ export async function processExpiredPendingVerifications(
             autoVerifiedAt: FieldValue.serverTimestamp(),
             resolvedAt: FieldValue.serverTimestamp(),
             verificationOutcome: 'AUTO_VERIFIED',
-            lastEventHash: eventHash,
-            auditSequence: nextSequence,
+            auditChainHeadHash: event.eventHash,
+            auditEventCount: event.sequence,
             updatedAt: FieldValue.serverTimestamp(),
           })
 
-          // Record immutable hash-chained audit event in sub-collection
-          const eventRef = issueRef.collection('events').doc()
-          transaction.set(eventRef, {
-            action: 'Resolution auto-verified',
-            actorUid: 'system:auto-verifier',
-            previousStatus: 'Pending Verification',
-            newStatus: 'Resolved',
-            remarks: 'Automatically resolved after 5-day citizen review window elapsed without dispute',
-            previousHash,
-            eventHash,
-            sequence: nextSequence,
-            timestamp: FieldValue.serverTimestamp(),
-            createdAt: FieldValue.serverTimestamp(),
-          })
+          // Match the lifecycle document ID and never overwrite an earlier event.
+          transaction.create(events.doc(event.eventHash), event)
 
           // Notify citizen
           if (data.reportedBy) {
@@ -163,6 +169,9 @@ export async function processExpiredPendingVerifications(
           autoVerifiedCount++
         } else {
           skippedCount++
+          if (outcome.needsReconciliation) {
+            console.warn(`[AutoVerifier] Skipped issue ${issueId}: audit metadata needs reconciliation`)
+          }
         }
       } catch (err) {
         console.error(`[AutoVerifier] Error processing issue ${issueId}:`, err)
