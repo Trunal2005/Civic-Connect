@@ -55,6 +55,7 @@ import {
   SelectValue,
 } from '@/components/ui/select'
 import { SlaBadge } from '@/components/common/SlaBadge'
+import { TrustTierBadge } from '@/components/common/TrustTierBadge'
 import { formatCompactSlaCountdown } from '@/config/slaRules'
 import { SlaEscalationBanner } from '@/components/admin/SlaEscalationBanner'
 import { DepartmentCsatWidget } from '@/components/admin/DepartmentCsatWidget'
@@ -1147,11 +1148,15 @@ export function AdminReportsPage() {
                   </div>
 
                   <div className="space-y-2 text-xs text-gray-500 dark:text-gray-400">
-                    <p>
+                    <p className="flex flex-wrap items-center gap-1.5">
                       <span className="font-medium text-gray-700 dark:text-gray-300">
                         {t('reportedBy')}:
                       </span>{' '}
-                      {reportedUser?.name || t('unknownUser')}
+                      <span>{reportedUser?.name || t('unknownUser')}</span>
+                      <TrustTierBadge
+                        trustTier={reportedUser?.trustTier || complaint.reporterTrustTier || 'Newcomer'}
+                        trustScore={reportedUser?.trustScore}
+                      />
                     </p>
 
                     <div className="flex flex-wrap items-center gap-1.5 pt-0.5">

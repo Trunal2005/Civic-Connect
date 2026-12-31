@@ -154,6 +154,10 @@ export function AuthProvider({ children }) {
           name,
           email,
           role: assignedRole,
+          trustScore: 0,
+          trustTier: 'Newcomer',
+          verifiedReportsCount: 0,
+          rejectedReportsCount: 0,
           createdAt: serverTimestamp(),
         })
       } catch (error) {

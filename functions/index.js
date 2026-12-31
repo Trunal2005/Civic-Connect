@@ -55,3 +55,8 @@ export {
   transcribeAndTranslateVoiceNote,
 } from './voiceTranscription.js'
 
+export {
+  onIssueStatusChanged,
+  handleIssueReputationUpdate,
+} from './reputationTrigger.js'
+

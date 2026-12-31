@@ -33,6 +33,7 @@ import {
 } from '@/firebase/notificationPreferences'
 import { useCivicGamification } from '@/hooks/useCivicGamification'
 import { BadgesShowcaseCard } from '@/components/citizen/BadgesShowcaseCard'
+import { TrustTierBadge } from '@/components/common/TrustTierBadge'
 import { CivicChampionLeaderboardCard } from '@/components/citizen/CivicChampionLeaderboardCard'
 import { CivicImpactCertificate } from '@/components/citizen/CivicImpactCertificate'
 import { useLanguage } from '@/contexts/LanguageContext'
@@ -504,6 +505,17 @@ export function ProfilePage() {
           </CardContent>
         </Card>
 
+        {/* Civic Trust Tier & Badges Showcase */}
+        <div className="mb-3 flex items-center gap-2">
+          <span className="text-xs font-semibold text-gray-600 dark:text-gray-400">
+            Civic Reporter Tier:
+          </span>
+          <TrustTierBadge
+            trustTier={user?.trustTier}
+            trustScore={user?.trustScore}
+            showScore={true}
+          />
+        </div>
         {/* Badges & Gamification Showcase Card */}
         <BadgesShowcaseCard
           badges={badges}

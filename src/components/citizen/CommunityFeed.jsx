@@ -28,6 +28,7 @@ import {
 } from 'lucide-react'
 import toast from 'react-hot-toast'
 import { EmptyState } from '@/components/common/EmptyState'
+import { TrustTierBadge } from '@/components/common/TrustTierBadge'
 import { SafeMarkdown } from '@/components/common/SafeMarkdown'
 import { sanitizeMarkdown } from '@/utils/sanitize'
 import {
@@ -455,6 +456,9 @@ export default function CommunityFeed() {
                   priorityKey ? t(priorityKey) : undefined
                 }
               >
+                <div className="px-4 pt-2 flex items-center justify-between gap-2">
+                  <TrustTierBadge trustTier={issue.reporterTrustTier || 'Newcomer'} />
+                </div>
                 <div className="p-4 sm:p-5 flex gap-3 sm:gap-4">
                   {/* Upvote Column */}
                   <div className="flex flex-col items-center shrink-0">
