@@ -1,6 +1,6 @@
 import crypto from 'node:crypto'
 import { Router, type Request, type Response } from 'express'
-import { FieldPath, getFirestore } from 'firebase-admin/firestore'
+import { FieldPath, getFirestore, Timestamp } from 'firebase-admin/firestore'
 import '../admin.js'
 
 export const publicRouter = Router()
@@ -49,23 +49,28 @@ function clampLimit(raw: unknown): number {
   return Math.min(MAX_PUBLIC_LIMIT, parsed)
 }
 
-function encodeCursor(createdAtIso: string | null, docId: string): string {
-  return Buffer.from(JSON.stringify({ c: createdAtIso, id: docId }), 'utf8').toString('base64url')
+function encodeCursor(createdAt: unknown, id: string): string {
+  // Date is suitable for display, but loses the fractional precision used by orderBy.
+  const c = createdAt instanceof Timestamp
+    ? { seconds: createdAt.seconds, nanoseconds: createdAt.nanoseconds }
+    : toIsoDate(createdAt)
+  return Buffer.from(JSON.stringify({ c, id }), 'utf8').toString('base64url')
 }
 
-function decodeCursor(raw: unknown): { createdAt: Date | null; id: string } | null {
+function decodeCursor(raw: unknown): { createdAt: Timestamp | Date | null; id: string } | null {
   if (typeof raw !== 'string' || !raw.trim()) return null
   try {
-    const parsed = JSON.parse(Buffer.from(raw, 'base64url').toString('utf8')) as {
-      c?: string | null
-      id?: string
+    const { c, id } = JSON.parse(Buffer.from(raw, 'base64url').toString('utf8'))
+    if (typeof id !== 'string' || !id) return null
+    if (c == null) return { createdAt: null, id }
+
+    // Previously issued cursors contain an ISO date string.
+    if (typeof c === 'string') {
+      const date = new Date(c)
+      return Number.isNaN(date.getTime()) ? null : { createdAt: date, id }
     }
-    if (!parsed?.id || typeof parsed.id !== 'string') return null
-    const d = parsed.c ? new Date(parsed.c) : null
-    return {
-      createdAt: d && !Number.isNaN(d.getTime()) ? d : null,
-      id: parsed.id,
-    }
+    if (!Number.isInteger(c.seconds) || !Number.isInteger(c.nanoseconds)) return null
+    return { createdAt: new Timestamp(c.seconds, c.nanoseconds), id }
   } catch {
     return null
   }
@@ -135,7 +140,7 @@ async function fetchPaginatedIssues(req: Request) {
   const docs = hasMore ? snapshot.docs.slice(0, pageLimit) : snapshot.docs
   const lastDoc = docs[docs.length - 1]
   const nextCursor = hasMore && lastDoc
-    ? encodeCursor(toIsoDate(lastDoc.data()?.createdAt), lastDoc.id)
+    ? encodeCursor(lastDoc.data()?.createdAt, lastDoc.id)
     : null
 
   return { docs, hasMore, nextCursor, pageLimit }
