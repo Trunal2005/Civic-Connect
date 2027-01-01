@@ -85,8 +85,82 @@ export function classifyRating(rating) {
   return null
 }
 
+const NEGATION_TOKENS = new Set([
+  'not',
+  'no',
+  'never',
+  'hardly',
+  'neither',
+  'nor',
+  'cannot',
+  "can't",
+  "won't",
+  "didn't",
+  "wasn't",
+  "isn't",
+  "aren't",
+  "don't",
+  "doesn't",
+  'without',
+])
+
+const CSAT_DEPARTMENT_ALIASES = Object.freeze({
+  roads: 'Roads',
+  'roads & infrastructure': 'Roads',
+  'public works department': 'Roads',
+  sanitation: 'Sanitation',
+  'sanitation & waste management': 'Sanitation',
+  'waste management & sanitation': 'Sanitation',
+  electricity: 'Electricity',
+  'street lighting & electrical': 'Electricity',
+  'electrical & power infrastructure': 'Electricity',
+  water: 'Water',
+  'water supply & drainage': 'Water',
+  'water works & sewerage board': 'Water',
+  'public safety': 'Public Safety',
+  'municipal enforcement': 'Public Safety',
+  'traffic & mobility': 'Public Safety',
+})
+
+export function normalizeCsatDepartment(department) {
+  if (typeof department !== 'string') return ''
+  const trimmed = department.trim()
+  if (!trimmed) return ''
+  return CSAT_DEPARTMENT_ALIASES[trimmed.toLowerCase()] || trimmed
+}
+
 /**
- * Analyzes citizen text comments for sentiment polarity based on civic feedback keywords.
+ * Computes a Bayesian confidence-adjusted CSAT score (0-100) so low-volume departments
+ * with 1-2 ratings do not unfairly outrank high-volume departments.
+ */
+export function computeWeightedCsatScore(
+  positiveCount,
+  totalCount,
+  { priorRate = 0.75, priorWeight = 5 } = {}
+) {
+  const pos = Math.max(0, Number(positiveCount) || 0)
+  const total = Math.max(0, Number(totalCount) || 0)
+  if (total === 0) return null
+  const weight = Math.max(0, Number(priorWeight) || 0)
+  const rate = Math.min(1, Math.max(0, Number(priorRate) || 0))
+  return Math.round(((pos + weight * rate) / (total + weight)) * 100)
+}
+
+function escapeRegExp(str) {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+function isNegatedAt(tokens, tokenIndex, windowSize = 3) {
+  const start = Math.max(0, tokenIndex - windowSize)
+  for (let i = start; i < tokenIndex; i++) {
+    if (NEGATION_TOKENS.has(tokens[i])) return true
+  }
+  return false
+}
+
+/**
+ * Analyzes citizen text comments for sentiment polarity using word-boundary matching
+ * and a negation lookback window (preventing substring traps like "unresolved" -> "resolved").
  *
  * @param {string} comment
  * @returns {{ sentiment: 'positive' | 'neutral' | 'negative', score: number, matchedKeywords: string[] }}
@@ -97,11 +171,46 @@ export function analyzeCommentSentiment(comment) {
   }
 
   const normalized = comment.toLowerCase()
-  const matchedPositive = POSITIVE_KEYWORDS.filter((word) => normalized.includes(word))
-  const matchedNegative = NEGATIVE_KEYWORDS.filter((word) => normalized.includes(word))
+  const tokens = normalized.match(/[a-z']+/g) || []
 
-  const score = matchedPositive.length - matchedNegative.length
-  const matchedKeywords = [...matchedPositive, ...matchedNegative]
+  let score = 0
+  const matchedKeywords = []
+  const consumedMultiWord = new Set()
+
+  // 1. Check multi-word phrases first (e.g. "thank you")
+  for (const phrase of POSITIVE_KEYWORDS.filter((w) => w.includes(' '))) {
+    const regex = new RegExp(`\\b${escapeRegExp(phrase)}\\b`, 'i')
+    const match = regex.exec(normalized)
+    if (match) {
+      const prefixTokens = (normalized.slice(0, match.index).match(/[a-z']+/g) || [])
+      const negated = isNegatedAt(prefixTokens, prefixTokens.length)
+      score += negated ? -1 : 1
+      matchedKeywords.push(negated ? `not ${phrase}` : phrase)
+      for (const part of phrase.split(' ')) consumedMultiWord.add(part)
+    }
+  }
+
+  // 2. Check single-word keywords with word-boundary token matching + negation lookback
+  const posSet = new Set(POSITIVE_KEYWORDS.filter((w) => !w.includes(' ')))
+  const negSet = new Set(NEGATIVE_KEYWORDS.filter((w) => !w.includes(' ')))
+
+  for (let i = 0; i < tokens.length; i++) {
+    const word = tokens[i]
+    if (consumedMultiWord.has(word)) continue
+
+    const isPos = posSet.has(word)
+    const isNeg = negSet.has(word)
+    if (!isPos && !isNeg) continue
+
+    const negated = isNegatedAt(tokens, i)
+    if (isPos) {
+      score += negated ? -1 : 1
+      matchedKeywords.push(negated ? `not ${word}` : word)
+    } else if (isNeg) {
+      score += negated ? 1 : -1
+      matchedKeywords.push(negated ? `not ${word}` : word)
+    }
+  }
 
   let sentiment = SENTIMENT_CATEGORIES.NEUTRAL
   if (score > 0) sentiment = SENTIMENT_CATEGORIES.POSITIVE

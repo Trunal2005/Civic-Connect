@@ -4,9 +4,11 @@ import {
   calculateCsatMetrics,
   calculateDepartmentCsat,
   classifyRating,
+  computeWeightedCsatScore,
   CSAT_DEPARTMENTS,
   getCsatStatus,
   hasValidFeedback,
+  normalizeCsatDepartment,
   SENTIMENT_CATEGORIES,
 } from './csat'
 
@@ -241,3 +243,35 @@ describe('CSAT & Sentiment Utilities', () => {
   })
 })
 
+
+
+describe('Word-Boundary Negation Sentiment, Weighted CSAT & Department Aliases (#835)', () => {
+  it('avoids substring false positives on unresolved, unsatisfied, and goodbye', () => {
+    const res = analyzeCommentSentiment('Issue remains unresolved and unsatisfied, goodbye')
+    expect(res.sentiment).toBe(SENTIMENT_CATEGORIES.NEGATIVE)
+    expect(res.score).toBe(-2)
+    expect(res.matchedKeywords).not.toContain('resolved')
+    expect(res.matchedKeywords).not.toContain('satisfied')
+    expect(res.matchedKeywords).not.toContain('good')
+  })
+
+  it('inverts polarity for negated positive and negative phrases', () => {
+    const neg = analyzeCommentSentiment('Not good at all and never helpful')
+    expect(neg.sentiment).toBe(SENTIMENT_CATEGORIES.NEGATIVE)
+    expect(neg.score).toBe(-2)
+
+    const pos = analyzeCommentSentiment('No delay and not slow')
+    expect(pos.sentiment).toBe(SENTIMENT_CATEGORIES.POSITIVE)
+    expect(pos.score).toBe(2)
+  })
+
+  it('computes confidence-weighted CSAT scores and normalizes department aliases', () => {
+    expect(computeWeightedCsatScore(0, 0)).toBeNull()
+    const lowVol = computeWeightedCsatScore(1, 1) // smoothed toward prior
+    const highVol = computeWeightedCsatScore(95, 100)
+    expect(highVol).toBeGreaterThan(lowVol)
+
+    expect(normalizeCsatDepartment('Public Works Department')).toBe('Roads')
+    expect(normalizeCsatDepartment('Water Supply & Drainage')).toBe('Water')
+  })
+})
