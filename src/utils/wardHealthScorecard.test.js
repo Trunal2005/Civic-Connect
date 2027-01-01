@@ -5,6 +5,9 @@ import {
   filterComplaintsForAnalytics,
   calculateWardHealthScorecards,
   exportWardScorecardsCsv,
+  computeWardConfidence,
+  detectWardRegressions,
+  summarizeAnalyticsExclusions,
 } from './wardHealthScorecard'
 
 import { downloadCsv } from './csv'
@@ -301,5 +304,44 @@ describe('validateComplaintJurisdiction', () => {
     )
 
     expect(result.status).toBe('valid')
+  })
+})
+
+
+describe('wardHealthScorecard confidence, regression detection & exclusions (#838)', () => {
+  it('classifies sample confidence tiers and smooths low-volume ward scores', () => {
+    expect(computeWardConfidence(0, 100)).toEqual({ confidence: 'low', smoothedScore: null })
+    const low = computeWardConfidence(1, 100, { priorScore: 75, priorWeight: 10 })
+    const high = computeWardConfidence(30, 100, { priorScore: 75, priorWeight: 10 })
+    expect(low.confidence).toBe('low')
+    expect(high.confidence).toBe('high')
+    expect(high.smoothedScore).toBeGreaterThan(low.smoothedScore)
+  })
+
+  it('detects SLA drops, backlog spikes, and turnaround degradations across windows', () => {
+    const alerts = detectWardRegressions(
+      [{ wardId: 'W1', wardName: 'Ward 1', slaComplianceRate: 60, overdueBacklog: 8, avgResolutionHours: 40 }],
+      [{ wardId: 'W1', wardName: 'Ward 1', slaComplianceRate: 85, overdueBacklog: 2, avgResolutionHours: 20 }]
+    )
+    expect(alerts.map((a) => a.type)).toEqual(['sla_drop', 'backlog_spike', 'turnaround_degradation'])
+    expect(alerts[0].severity).toBe('high')
+  })
+
+  it('summarizes excluded complaints missing createdAt or resolvedAt durations', () => {
+    const nowMs = 1700000000000
+    const summary = summarizeAnalyticsExclusions(
+      [
+        { id: '1', status: 'Pending' },
+        { id: '2', status: 'Pending', createdAt: nowMs + 60_000 },
+        { id: '3', status: 'Resolved', createdAt: nowMs - 60_000 },
+      ],
+      nowMs
+    )
+    expect(summary).toEqual({
+      total: 3,
+      missingCreatedAt: 1,
+      futureCreatedAt: 1,
+      missingResolvedDuration: 1,
+    })
   })
 })

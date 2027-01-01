@@ -410,3 +410,129 @@ export function exportWardScorecardsCsv(wardScorecards, filters = {}, now = new 
   const filename = `ward-infrastructure-health-scorecard-${formatDateStamp(now)}.csv`
   downloadCsv(filename, csvContent)
 }
+
+
+/**
+ * Classifies sample-size reliability for a ward and computes a Bayesian-smoothed health score
+ * so 1-2 complaint wards do not swing wildly between 0 and 100.
+ */
+export function computeWardConfidence(
+  totalTickets,
+  rawScore,
+  { priorScore = 75, priorWeight = 10 } = {}
+) {
+  const n = Math.max(0, Number(totalTickets) || 0)
+  const confidence = n >= 20 ? 'high' : n >= 5 ? 'medium' : 'low'
+  if (n === 0 || typeof rawScore !== 'number' || !Number.isFinite(rawScore)) {
+    return { confidence, smoothedScore: null }
+  }
+  const weight = Math.max(0, Number(priorWeight) || 0)
+  const smoothedScore = Math.round(((rawScore * n + priorScore * weight) / (n + weight)) * 10) / 10
+  return { confidence, smoothedScore }
+}
+
+/**
+ * Detects period-over-period ward regressions (SLA compliance drops, backlog spikes,
+ * and turnaround degradations) sorted by severity descending.
+ */
+export function detectWardRegressions(
+  currentScorecards = [],
+  baselineScorecards = [],
+  { slaDropThreshold = 10, backlogSpikeThreshold = 3, turnaroundMultiplier = 1.5 } = {}
+) {
+  const baseMap = new Map(
+    (Array.isArray(baselineScorecards) ? baselineScorecards : [])
+      .filter((w) => w?.wardId)
+      .map((w) => [w.wardId, w])
+  )
+
+  const alerts = []
+  for (const curr of Array.isArray(currentScorecards) ? currentScorecards : []) {
+    if (!curr?.wardId) continue
+    const base = baseMap.get(curr.wardId)
+    if (!base) continue
+
+    const currSla = curr.slaComplianceRate
+    const baseSla = base.slaComplianceRate
+    if (typeof currSla === 'number' && typeof baseSla === 'number') {
+      const drop = Math.round((baseSla - currSla) * 10) / 10
+      if (drop >= slaDropThreshold) {
+        alerts.push({
+          wardId: curr.wardId,
+          wardName: curr.wardName || curr.wardId,
+          type: 'sla_drop',
+          severity: drop >= slaDropThreshold * 2 ? 'high' : 'medium',
+          delta: -drop,
+          current: currSla,
+          baseline: baseSla,
+        })
+      }
+    }
+
+    const backlogDelta = (Number(curr.overdueBacklog) || 0) - (Number(base.overdueBacklog) || 0)
+    if (backlogDelta >= backlogSpikeThreshold) {
+      alerts.push({
+        wardId: curr.wardId,
+        wardName: curr.wardName || curr.wardId,
+        type: 'backlog_spike',
+        severity: backlogDelta >= backlogSpikeThreshold * 2 ? 'high' : 'medium',
+        delta: backlogDelta,
+        current: Number(curr.overdueBacklog) || 0,
+        baseline: Number(base.overdueBacklog) || 0,
+      })
+    }
+
+    if (
+      typeof curr.avgResolutionHours === 'number' &&
+      typeof base.avgResolutionHours === 'number' &&
+      base.avgResolutionHours > 0 &&
+      curr.avgResolutionHours >= base.avgResolutionHours * turnaroundMultiplier
+    ) {
+      const ratio = Math.round((curr.avgResolutionHours / base.avgResolutionHours) * 100) / 100
+      alerts.push({
+        wardId: curr.wardId,
+        wardName: curr.wardName || curr.wardId,
+        type: 'turnaround_degradation',
+        severity: ratio >= turnaroundMultiplier * 1.5 ? 'high' : 'medium',
+        delta: Math.round((curr.avgResolutionHours - base.avgResolutionHours) * 10) / 10,
+        current: curr.avgResolutionHours,
+        baseline: base.avgResolutionHours,
+      })
+    }
+  }
+
+  return alerts.sort((a, b) => {
+    if (a.severity !== b.severity) return a.severity === 'high' ? -1 : 1
+    return String(a.wardId).localeCompare(String(b.wardId))
+  })
+}
+
+/**
+ * Summarizes complaints excluded from analytics due to missing/future timestamps.
+ */
+export function summarizeAnalyticsExclusions(complaints = [], nowMs = Date.now()) {
+  const list = Array.isArray(complaints) ? complaints : []
+  let missingCreatedAt = 0
+  let futureCreatedAt = 0
+  let missingResolvedDuration = 0
+
+  for (const c of list) {
+    if (!c) continue
+    const createdMs = parseTimestamp(c.createdAt)
+    if (!createdMs) {
+      missingCreatedAt += 1
+    } else if (createdMs > nowMs) {
+      futureCreatedAt += 1
+    }
+    if (isResolved(c) && resolutionHours(c) == null) {
+      missingResolvedDuration += 1
+    }
+  }
+
+  return {
+    total: list.length,
+    missingCreatedAt,
+    futureCreatedAt,
+    missingResolvedDuration,
+  }
+}
