@@ -1,9 +1,10 @@
-import { parseTimestamp } from './sla'
+import { isSlaBreached, parseTimestamp } from './sla'
 import { DEPARTMENT_CONFIG, normalizeDepartmentKey, DEPARTMENT_KEYS } from './departmentCrests'
 
 export const OPEN_TICKET_STATUSES = ['Pending', 'In Progress', 'Reopened']
 const configuredThreshold = Number(import.meta.env.VITE_DEPARTMENT_WORKLOAD_THRESHOLD)
 export const DEPARTMENT_WORKLOAD_THRESHOLD = Number.isFinite(configuredThreshold) && configuredThreshold > 0 ? configuredThreshold : 20
+export const SLA_BREACH_BONUS_POINTS = 4
 
 export const SEVERITY_WEIGHTS = {
   Urgent: 5,
@@ -12,7 +13,11 @@ export const SEVERITY_WEIGHTS = {
   Low: 1,
 }
 
-export function getComplaintWorkloadPoints(complaint, nowMs = Date.now()) {
+export function getComplaintWorkloadPoints(
+  complaint,
+  nowMs = Date.now(),
+  { includeSlaBreach = false } = {}
+) {
   const severity =
     complaint?.severity ||
     complaint?.priority ||
@@ -26,12 +31,16 @@ export function getComplaintWorkloadPoints(complaint, nowMs = Date.now()) {
     : 0
 
   const agePoints = Math.min(3, Math.floor(ageHours / 24))
+  const breached = Boolean(createdMs && isSlaBreached(complaint, nowMs))
+  const breachPoints = breached ? SLA_BREACH_BONUS_POINTS : 0
 
   return {
     severityPoints,
     agePoints,
+    breachPoints,
+    isSlaBreached: breached,
     ageHours,
-    totalPoints: severityPoints + agePoints,
+    totalPoints: severityPoints + agePoints + (includeSlaBreach ? breachPoints : 0),
   }
 }
 
@@ -90,14 +99,60 @@ export function getDepartmentRecommendation(category, workload = [], threshold =
     (item) => item.department.toLowerCase() === department.toLowerCase()
   )
 
+  const isOverCapacity = (current?.count || 0) > threshold
+  const loadRatio = threshold > 0 ? Math.round(((current?.count || 0) / threshold) * 100) / 100 : 0
+
+  let alternativeDepartment = null
+  if (isOverCapacity && Array.isArray(workload) && workload.length > 0) {
+    const candidates = workload
+      .filter((item) => item?.department && item.department.toLowerCase() !== department.toLowerCase() && !item.isOverCapacity)
+      .sort((a, b) => (a.workloadScore ?? 0) - (b.workloadScore ?? 0) || (a.count ?? 0) - (b.count ?? 0))
+    if (candidates.length > 0) {
+      alternativeDepartment = candidates[0].department
+    }
+  }
+
   return {
     department,
     count: current?.count || 0,
     workloadScore: current?.workloadScore || 0,
-    isOverCapacity: (current?.count || 0) > threshold,
-    reason: current?.count > threshold
+    isOverCapacity,
+    loadRatio,
+    alternativeDepartment,
+    reason: isOverCapacity
       ? 'Category match; department is above its workload threshold.'
       : 'Recommended from the complaint category.',
+  }
+}
+
+/**
+ * Returns department workload alongside unassigned open-ticket and SLA-breached telemetry.
+ */
+export function getWorkloadSummary(
+  complaints = [],
+  { threshold = DEPARTMENT_WORKLOAD_THRESHOLD, nowMs = Date.now() } = {}
+) {
+  const list = Array.isArray(complaints) ? complaints : []
+  let unassignedCount = 0
+  let totalOpenCount = 0
+  let breachedCount = 0
+
+  for (const complaint of list) {
+    if (!OPEN_TICKET_STATUSES.includes(complaint?.status)) continue
+    totalOpenCount += 1
+    if (typeof complaint.department !== 'string' || !complaint.department.trim()) {
+      unassignedCount += 1
+    }
+    if (parseTimestamp(complaint?.createdAt) && isSlaBreached(complaint, nowMs)) {
+      breachedCount += 1
+    }
+  }
+
+  return {
+    departments: getDepartmentWorkload(list, { threshold, nowMs }),
+    unassignedCount,
+    totalOpenCount,
+    breachedCount,
   }
 }
 

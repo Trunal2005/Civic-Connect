@@ -1,8 +1,10 @@
 ﻿import { describe, expect, it } from 'vitest'
 import {
+  SLA_BREACH_BONUS_POINTS,
   getComplaintWorkloadPoints,
   getDepartmentRecommendation,
   getDepartmentWorkload,
+  getWorkloadSummary,
 } from './departmentWorkload'
 
 const NOW = new Date('2026-12-08T12:00:00Z').getTime()
@@ -198,5 +200,46 @@ describe('validateWorkerAssignmentEligibility', () => {
       'WORKER_UNAVAILABLE',
       'WORKLOAD_LIMIT_REACHED',
     ])
+  })
+})
+
+
+describe('SLA-weighted workload, unassigned telemetry & load-balanced fallback (#837)', () => {
+  it('adds SLA breach bonus points for breached open tickets', () => {
+    const breached = getComplaintWorkloadPoints(
+      { department: 'Public Safety', status: 'Pending', severity: 'High', createdAt: NOW - 200 * 3600000 },
+      NOW,
+      { includeSlaBreach: true }
+    )
+    expect(breached.isSlaBreached).toBe(true)
+    expect(breached.breachPoints).toBe(SLA_BREACH_BONUS_POINTS)
+    expect(breached.totalPoints).toBe(3 + 3 + SLA_BREACH_BONUS_POINTS)
+  })
+
+  it('tracks unassigned open tickets and breached counts in getWorkloadSummary', () => {
+    const summary = getWorkloadSummary([
+      { department: '', status: 'Pending', createdAt: NOW - 10 * 3600000 },
+      { department: 'Public Safety', status: 'Pending', severity: 'High', createdAt: NOW - 200 * 3600000 },
+      { department: 'Roads', status: 'Resolved', createdAt: NOW - 200 * 3600000 },
+    ], { nowMs: NOW })
+
+    expect(summary.totalOpenCount).toBe(2)
+    expect(summary.unassignedCount).toBe(1)
+    expect(summary.breachedCount).toBe(1)
+    expect(summary.departments).toHaveLength(1)
+  })
+
+  it('suggests alternativeDepartment and loadRatio when primary department is over capacity', () => {
+    const rec = getDepartmentRecommendation(
+      'Potholes & Road Damage',
+      [
+        { department: 'Roads', count: 25, workloadScore: 80, isOverCapacity: true },
+        { department: 'Sanitation', count: 4, workloadScore: 8, isOverCapacity: false },
+      ],
+      20
+    )
+    expect(rec.isOverCapacity).toBe(true)
+    expect(rec.loadRatio).toBe(1.25)
+    expect(rec.alternativeDepartment).toBe('Sanitation')
   })
 })
