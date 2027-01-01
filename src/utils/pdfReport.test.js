@@ -8,8 +8,10 @@ import {
   buildReportSummary,
   describeFilters,
   generateComplaintsPdf,
+  slicePdfRows,
   toPdfRows,
   toPdfText,
+  toTransliteratedPdfText,
 } from './pdfReport'
 
 const NOW = new Date(2026, 10, 12, 12, 0, 0) // 12 Nov 2026, local
@@ -172,5 +174,30 @@ describe('generateComplaintsPdf', () => {
   it('still renders when the filtered list is empty', () => {
     const doc = generateComplaintsPdf({ complaints: [], filters: { status: 'resolved' }, now: NOW })
     expect(doc.getNumberOfPages()).toBe(1)
+  })
+})
+
+
+describe('PDF transliteration, null-safe summary & row-cap guards (#839)', () => {
+  it('transliterates smart punctuation, rupee symbols, and Devanagari text legibly', () => {
+    expect(toTransliteratedPdfText('“Repair” — ₹500')).toBe('"Repair" - Rs.500')
+    const transliterated = toTransliteratedPdfText('सड़क')
+    expect(transliterated).not.toContain('?')
+    expect(transliterated.length).toBeGreaterThan(0)
+    expect(toPdfText('सड़क', { transliterate: true })).toBe(transliterated)
+  })
+
+  it('handles null/undefined inputs in buildReportSummary and caps rows via slicePdfRows', () => {
+    expect(buildReportSummary(null)).toEqual({
+      total: 0,
+      resolved: 0,
+      open: 0,
+      rejected: 0,
+      slaBreached: 0,
+      departments: [],
+    })
+    const sliced = slicePdfRows([complaint(), complaint(), complaint()], 2)
+    expect(sliced.items).toHaveLength(2)
+    expect(sliced.truncatedCount).toBe(1)
   })
 })

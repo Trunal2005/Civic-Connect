@@ -28,13 +28,17 @@ export const PDF_TABLE_HEAD = [
   'Address',
 ]
 
+export const DEFAULT_MAX_PDF_ROWS = 1000
+
 /** Headline counts and the per-department breakdown for the filtered complaints. */
 export function buildReportSummary(complaints, now = Date.now()) {
+  const list = Array.isArray(complaints) ? complaints : []
   const nowMs = now instanceof Date ? now.getTime() : now
-  const summary = { total: complaints.length, resolved: 0, open: 0, rejected: 0, slaBreached: 0 }
+  const summary = { total: list.length, resolved: 0, open: 0, rejected: 0, slaBreached: 0 }
   const byDept = new Map()
 
-  for (const c of complaints) {
+  for (const c of list) {
+    if (!c) continue
     const status = (c.status || '').toLowerCase()
     const breached = isSlaBreached(c, nowMs)
     const dept = c.department || UNASSIGNED
@@ -92,13 +96,56 @@ export function describeFilters(filters = {}) {
   ]
 }
 
+const DEVANAGARI_MAP = {
+  अ: 'a', आ: 'aa', इ: 'i', ई: 'ee', उ: 'u', ऊ: 'oo', ए: 'e', ऐ: 'ai', ओ: 'o', औ: 'au',
+  क: 'k', ख: 'kh', ग: 'g', घ: 'gh', च: 'ch', छ: 'chh', ज: 'j', झ: 'jh', ट: 't', ठ: 'th',
+  ड: 'd', ढ: 'dh', ण: 'n', त: 't', थ: 'th', द: 'd', ध: 'dh', न: 'n', प: 'p', फ: 'ph',
+  ब: 'b', भ: 'bh', म: 'm', य: 'y', र: 'r', ल: 'l', व: 'v', श: 'sh', ष: 'sh', स: 's',
+  ह: 'h', ड़: 'd', ढ़: 'dh', 'ा': 'a', 'ि': 'i', 'ी': 'ee', 'ु': 'u', 'ू': 'oo',
+  'े': 'e', 'ै': 'ai', 'ो': 'o', 'ौ': 'au', 'ं': 'n', 'ः': 'h', '्': '', 'ँ': 'n', '\u093C': '',
+  '०': '0', '१': '1', '२': '2', '३': '3', '४': '4', '५': '5', '६': '6', '७': '7', '८': '8', '९': '9',
+}
+
+/**
+ * Normalizes smart punctuation, currency symbols, and Devanagari text into legible Latin-1 PDF text.
+ */
+export function toTransliteratedPdfText(value) {
+  if (value == null) return ''
+  let text = String(value)
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/[“”]/g, '"')
+    .replace(/[‘’]/g, "'")
+    .replace(/[—–]/g, '-')
+    .replace(/₹/g, 'Rs.')
+
+  let out = ''
+  for (const ch of text) {
+    out += Object.hasOwn(DEVANAGARI_MAP, ch) ? DEVANAGARI_MAP[ch] : ch
+  }
+  return out.replace(/[^\u0020-\u007E\u00A0-\u00FF]/g, '?').trim()
+}
+
 // The built-in PDF fonts only cover Latin-1; anything else would print as garbage, so show "?" instead.
-export function toPdfText(value) {
+export function toPdfText(value, { transliterate = false } = {}) {
+  if (transliterate) return toTransliteratedPdfText(value)
   if (value == null) return ''
   return String(value)
     .replace(/[\r\n\t]+/g, ' ')
     .replace(/[^\u0020-\u007E\u00A0-\u00FF]/g, '?')
     .trim()
+}
+
+/**
+ * Caps PDF table rows cleanly and returns truncation telemetry.
+ */
+export function slicePdfRows(complaints = [], maxRows = DEFAULT_MAX_PDF_ROWS) {
+  const list = Array.isArray(complaints) ? complaints : []
+  const cap = Math.max(1, Number(maxRows) || DEFAULT_MAX_PDF_ROWS)
+  const items = list.slice(0, cap)
+  return {
+    items,
+    truncatedCount: Math.max(0, list.length - items.length),
+  }
 }
 
 function slaLabel(complaint, nowMs) {
