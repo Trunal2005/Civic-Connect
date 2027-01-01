@@ -1,5 +1,6 @@
 import { doc, runTransaction, serverTimestamp } from 'firebase/firestore'
 import { auth, db } from './services'
+import { buildComplaintEvent } from './complaintEvents'
 import { getComplaintEditError } from '@/utils/complaintEdit'
 import { sanitizeText, sanitizeMarkdown } from '@/utils/sanitize'
 
@@ -11,22 +12,34 @@ function normalizedField(field, value) {
   return sanitizeText(value)
 }
 
-export function saveComplaintEdits(baseline, draft, ownerUid) {
-  const session = auth.currentUser
+function generateEventId() {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `edit-${crypto.randomUUID()}`
+  }
+  return `edit-${Date.now()}-${Math.floor(Math.random() * 1e6)}`
+}
+
+export function saveComplaintEdits(
+  baseline,
+  draft,
+  ownerUid,
+  { customDb = db, customAuth = auth } = {}
+) {
+  const session = customAuth.currentUser
   function assertCurrentSession() {
-    if (!session || session.uid !== ownerUid || auth.currentUser !== session) {
+    if (!session || session.uid !== ownerUid || customAuth.currentUser !== session) {
       throw new ComplaintEditError('Your sign-in session changed. Sign in again and reopen the complaint to edit it.')
     }
   }
 
-  const ref = doc(db, 'issues', baseline.id)
+  const ref = doc(customDb, 'issues', baseline.id)
   // The form validates strings before saving. Trimming both sides keeps a
   // formatting-only edit from rewriting a field from an older snapshot.
   const changes = ['title', 'description', 'address']
     .map(field => [field, normalizedField(field, draft[field])])
     .filter(([field, value]) => value !== normalizedField(field, baseline[field]))
 
-  return runTransaction(db, async transaction => {
+  return runTransaction(customDb, async transaction => {
     assertCurrentSession()
     const current = (await transaction.get(ref)).data()
     assertCurrentSession()
@@ -52,9 +65,31 @@ export function saveComplaintEdits(baseline, draft, ownerUid) {
 
     const error = getComplaintEditError({ ...current, ...patch })
     if (error) throw new ComplaintEditError(error)
-    if (Object.keys(patch).length === 0) return false
+    const changedFields = Object.keys(patch)
+    if (changedFields.length === 0) return false
 
-    transaction.update(ref, { ...patch, updatedAt: serverTimestamp() })
+    const nextEditCount = Math.max(0, Number(current.editCount) || 0) + 1
+    transaction.update(ref, {
+      ...patch,
+      editCount: nextEditCount,
+      lastEditedBy: ownerUid,
+      updatedAt: serverTimestamp(),
+    })
+
+    if (typeof transaction.set === 'function') {
+      const eventRef = doc(customDb, 'issues', baseline.id, 'events', generateEventId())
+      transaction.set(
+        eventRef,
+        buildComplaintEvent({
+          actorUid: ownerUid,
+          action: 'Complaint edited',
+          previousStatus: current.status,
+          newStatus: current.status,
+          remarks: `Citizen updated fields: ${changedFields.join(', ')}.`,
+        })
+      )
+    }
+
     return true
   })
 }

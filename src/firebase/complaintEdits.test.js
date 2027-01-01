@@ -77,4 +77,43 @@ describe('complaintEdits transaction ownership and sanitization diffing (Issue #
     expect(ok).toBe(false)
     expect(mocks.txUpdate).not.toHaveBeenCalled()
   })
+
+  it('records atomic audit event, increments editCount, and supports customDb/customAuth DI (#841)', async () => {
+    const txSet = vi.fn()
+    const customAuth = { currentUser: { uid: 'owner-1' } }
+    const customDb = { __custom: true }
+    mocks.runTransaction.mockImplementation(async (dbArg, fn) => {
+      expect(dbArg).toBe(customDb)
+      return fn({
+        get: async () => ({ data: () => ({ ...baseline, editCount: 2 }) }),
+        update: mocks.txUpdate,
+        set: txSet,
+      })
+    })
+
+    const ok = await saveComplaintEdits(
+      baseline,
+      { ...baseline, title: 'Updated Title', address: '456 Oak Ave' },
+      'owner-1',
+      { customDb, customAuth }
+    )
+    expect(ok).toBe(true)
+    expect(mocks.txUpdate).toHaveBeenCalledWith(
+      'issues/cmp-1',
+      expect.objectContaining({
+        title: 'Updated Title',
+        address: '456 Oak Ave',
+        editCount: 3,
+        lastEditedBy: 'owner-1',
+      })
+    )
+    expect(txSet).toHaveBeenCalledWith(
+      expect.stringContaining('issues/cmp-1'),
+      expect.objectContaining({
+        actorUid: 'owner-1',
+        action: 'Complaint edited',
+        remarks: 'Citizen updated fields: title, address.',
+      })
+    )
+  })
 })
