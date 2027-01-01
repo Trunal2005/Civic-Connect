@@ -1,6 +1,9 @@
 
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { resolveCitizenComplaintDocumentId } from './complaintReferences'
+import {
+  resolveCitizenComplaintDocumentId,
+  resolveCitizenComplaintDocumentIds,
+} from './complaintReferences'
 
 const firestore = vi.hoisted(() => ({
   getDoc: vi.fn(),
@@ -179,5 +182,38 @@ describe('resolveCitizenComplaintDocumentId', () => {
     await expect(
       resolveCitizenComplaintDocumentId('public-doc-789', 'citizen-viewer'),
     ).resolves.toBe('public-doc-789')
+  })
+})
+
+
+describe('ownership scoping, path guards & batch lookup (#843)', () => {
+  it('rejects path-traversal references containing slashes before calling Firestore', async () => {
+    await expect(resolveCitizenComplaintDocumentId('issues/doc-1', 'citizen-1')).resolves.toBeNull()
+    expect(firestore.getDoc).not.toHaveBeenCalled()
+    expect(firestore.getDocs).not.toHaveBeenCalled()
+  })
+
+  it('enforces requireOwnership=true for non-owner readable documents', async () => {
+    firestore.getDoc.mockResolvedValue({
+      exists: () => true,
+      id: 'public-doc-789',
+      data: () => ({ reportedBy: 'someone-else' }),
+    })
+
+    await expect(
+      resolveCitizenComplaintDocumentId('public-doc-789', 'citizen-viewer', { requireOwnership: true })
+    ).resolves.toBeNull()
+  })
+
+  it('deduplicates and resolves batch references via resolveCitizenComplaintDocumentIds', async () => {
+    firestore.getDoc.mockResolvedValue(ownedComplaint)
+
+    const map = await resolveCitizenComplaintDocumentIds(
+      ['firestore-doc-123', 'firestore-doc-123', 'bad/path'],
+      'citizen-1'
+    )
+    expect(map.get('firestore-doc-123')).toBe('firestore-doc-123')
+    expect(map.get('bad/path')).toBeNull()
+    expect(firestore.getDoc).toHaveBeenCalledTimes(1)
   })
 })
