@@ -8,9 +8,20 @@ export const STANDARD_DEPARTMENTS = [
   'Public Safety',
 ]
 
-const STANDARD_DEPT_LOOKUP = new Map(
-  STANDARD_DEPARTMENTS.map((dept) => [dept.toLowerCase(), dept])
-)
+const STANDARD_DEPT_LOOKUP = new Map([
+  ...STANDARD_DEPARTMENTS.map((dept) => [dept.toLowerCase(), dept]),
+  ['roads & infrastructure', 'Roads'],
+  ['public works department', 'Roads'],
+  ['sanitation & waste management', 'Sanitation'],
+  ['waste management & sanitation', 'Sanitation'],
+  ['public health & sanitation', 'Sanitation'],
+  ['street lighting & electrical', 'Electricity'],
+  ['electrical & power infrastructure', 'Electricity'],
+  ['water supply & drainage', 'Water'],
+  ['water works & sewerage board', 'Water'],
+  ['municipal enforcement', 'Public Safety'],
+  ['traffic & mobility', 'Public Safety'],
+])
 
 /**
  * Safely divides numerator by denominator, returning null when denominator <= 0.
@@ -267,4 +278,133 @@ export function calculateDepartmentScorecards(complaints = [], nowMs = Date.now(
       overdueBacklog: summaryOverdueBacklog,
     },
   }
+}
+
+
+/**
+ * Computes a composite 0-100 department health index and grade from SLA compliance,
+ * turnaround efficiency against target, and overdue backlog.
+ */
+export function computeDepartmentHealthScore(scorecard) {
+  if (!scorecard || !Number(scorecard.totalAssigned)) {
+    return { score: null, grade: 'N/A', status: 'neutral' }
+  }
+
+  const compliance = Number.isFinite(scorecard.slaComplianceRate)
+    ? Math.min(100, Math.max(0, scorecard.slaComplianceRate))
+    : 100
+
+  let turnaroundScore = 100
+  if (
+    Number.isFinite(scorecard.avgResolutionHours) &&
+    Number.isFinite(scorecard.slaTargetHours) &&
+    scorecard.slaTargetHours > 0
+  ) {
+    const ratio = scorecard.avgResolutionHours / scorecard.slaTargetHours
+    turnaroundScore = Math.max(0, Math.min(100, 100 - Math.max(0, ratio - 0.5) * 50))
+  }
+
+  const backlogPenalty = Math.min(30, Math.max(0, Number(scorecard.overdueBacklog) || 0) * 5)
+  const rawScore = compliance * 0.65 + turnaroundScore * 0.35 - backlogPenalty
+  const score = Math.round(Math.max(0, Math.min(100, rawScore)))
+
+  let grade = 'F'
+  let status = 'critical'
+  if (score >= 90) {
+    grade = 'A'
+    status = 'good'
+  } else if (score >= 75) {
+    grade = 'B'
+    status = 'good'
+  } else if (score >= 60) {
+    grade = 'C'
+    status = 'warning'
+  } else if (score >= 45) {
+    grade = 'D'
+    status = 'warning'
+  }
+
+  return { score, grade, status }
+}
+
+/**
+ * Deterministically ranks department scorecards by composite health score descending.
+ */
+export function rankDepartmentScorecards(scorecards = []) {
+  if (!Array.isArray(scorecards)) return []
+  return scorecards
+    .filter(Boolean)
+    .map((card) => ({
+      ...card,
+      health: computeDepartmentHealthScore(card),
+    }))
+    .sort((a, b) => {
+      const scoreA = a.health.score ?? -1
+      const scoreB = b.health.score ?? -1
+      if (scoreB !== scoreA) return scoreB - scoreA
+      const compA = a.slaComplianceRate ?? -1
+      const compB = b.slaComplianceRate ?? -1
+      if (compB !== compA) return compB - compA
+      const backA = a.overdueBacklog ?? Infinity
+      const backB = b.overdueBacklog ?? Infinity
+      if (backA !== backB) return backA - backB
+      return String(a.department || '').localeCompare(String(b.department || ''))
+    })
+}
+
+/**
+ * Computes period-over-period trend deltas for each department across two reporting windows.
+ */
+export function compareDepartmentScorecards(currentDepartments = [], previousDepartments = []) {
+  const prevMap = new Map(
+    (Array.isArray(previousDepartments) ? previousDepartments : [])
+      .filter((d) => d?.department)
+      .map((d) => [d.department, d])
+  )
+
+  return (Array.isArray(currentDepartments) ? currentDepartments : [])
+    .filter((d) => d?.department)
+    .map((curr) => {
+      const prev = prevMap.get(curr.department)
+      if (!prev) {
+        return {
+          department: curr.department,
+          slaComplianceDelta: null,
+          avgResolutionHoursDelta: null,
+          overdueBacklogDelta: null,
+          trend: 'stable',
+        }
+      }
+
+      const slaComplianceDelta =
+        curr.slaComplianceRate != null && prev.slaComplianceRate != null
+          ? Math.round((curr.slaComplianceRate - prev.slaComplianceRate) * 10) / 10
+          : null
+
+      const avgResolutionHoursDelta =
+        curr.avgResolutionHours != null && prev.avgResolutionHours != null
+          ? Math.round((curr.avgResolutionHours - prev.avgResolutionHours) * 10) / 10
+          : null
+
+      const overdueBacklogDelta =
+        (Number(curr.overdueBacklog) || 0) - (Number(prev.overdueBacklog) || 0)
+
+      let signal = 0
+      if (slaComplianceDelta !== null) {
+        if (slaComplianceDelta >= 3) signal += 1
+        else if (slaComplianceDelta <= -3) signal -= 1
+      }
+      if (overdueBacklogDelta < 0) signal += 1
+      else if (overdueBacklogDelta > 0) signal -= 1
+
+      const trend = signal > 0 ? 'improving' : signal < 0 ? 'declining' : 'stable'
+
+      return {
+        department: curr.department,
+        slaComplianceDelta,
+        avgResolutionHoursDelta,
+        overdueBacklogDelta,
+        trend,
+      }
+    })
 }

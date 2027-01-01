@@ -2,10 +2,13 @@ import { describe, expect, it } from 'vitest'
 import {
   STANDARD_DEPARTMENTS,
   calculateDepartmentScorecards,
+  compareDepartmentScorecards,
+  computeDepartmentHealthScore,
   getBacklogTone,
   getSlaComplianceTone,
   getTurnaroundTone,
   normalizeAssignedDepartment,
+  rankDepartmentScorecards,
   safeDivide,
 } from './departmentScorecard'
 
@@ -222,5 +225,44 @@ describe('calculateDepartmentScorecards', () => {
     expect(summary.avgResolutionHours).toBe(22) // (12 + 24 + 30) / 3 = 22
     expect(summary.slaComplianceRate).toBe(50) // 4 / 8 = 50%
     expect(summary.overdueBacklog).toBe(3)
+  })
+})
+
+
+describe('composite health scoring, ranking & period-over-period trends (#836)', () => {
+  it('normalizes legacy department aliases to canonical short names', () => {
+    expect(normalizeAssignedDepartment('Public Works Department')).toBe('Roads')
+    expect(normalizeAssignedDepartment('Water Supply & Drainage')).toBe('Water')
+  })
+
+  it('computes bounded 0-100 health scores and ranks deterministically', () => {
+    expect(computeDepartmentHealthScore({ totalAssigned: 0 })).toEqual({
+      score: null,
+      grade: 'N/A',
+      status: 'neutral',
+    })
+
+    const ranked = rankDepartmentScorecards([
+      { department: 'Water', totalAssigned: 10, slaComplianceRate: 50, avgResolutionHours: 16, slaTargetHours: 8, overdueBacklog: 4 },
+      { department: 'Roads', totalAssigned: 10, slaComplianceRate: 95, avgResolutionHours: 20, slaTargetHours: 40, overdueBacklog: 0 },
+    ])
+    expect(ranked[0].department).toBe('Roads')
+    expect(ranked[0].health.grade).toBe('A')
+    expect(ranked[1].health.score).toBeLessThan(ranked[0].health.score)
+  })
+
+  it('computes period-over-period improving, stable, and declining trends', () => {
+    const trends = compareDepartmentScorecards(
+      [
+        { department: 'Roads', slaComplianceRate: 92, avgResolutionHours: 18, overdueBacklog: 0 },
+        { department: 'Water', slaComplianceRate: 60, avgResolutionHours: 14, overdueBacklog: 5 },
+      ],
+      [
+        { department: 'Roads', slaComplianceRate: 80, avgResolutionHours: 24, overdueBacklog: 2 },
+        { department: 'Water', slaComplianceRate: 78, avgResolutionHours: 10, overdueBacklog: 1 },
+      ]
+    )
+    expect(trends[0]).toMatchObject({ department: 'Roads', slaComplianceDelta: 12, overdueBacklogDelta: -2, trend: 'improving' })
+    expect(trends[1]).toMatchObject({ department: 'Water', slaComplianceDelta: -18, overdueBacklogDelta: 4, trend: 'declining' })
   })
 })
